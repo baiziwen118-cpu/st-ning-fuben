@@ -2,17 +2,35 @@
   'use strict';
 
   const PLUGIN_ID = 'ning_fuben_studio';
-  const PLUGIN_VERSION = '1.0.0';
+  const PLUGIN_VERSION = '1.0.1';
   const PLUGIN_NAME = '宁宁无限流副本工坊';
   const INJECT_ID = 'ning_fuben_director_inject';
   const STORAGE_KEY_CFG = 'ning_fuben_cfg_v1';
   const STORAGE_KEY_LIB = 'ning_fuben_lib_v1';
   const STORAGE_KEY_CHAT_MAP = 'ning_fuben_chat_map_v1';
 
-  if (window.__NING_FUBEN_LOADED__) {
-    try { window.__NING_FUBEN_CLEANUP__ && window.__NING_FUBEN_CLEANUP__(); } catch (_) {}
+  const hostWin = (() => {
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) {
+        return window.parent;
+      }
+    } catch (_) {}
+    return window;
+  })();
+  const hostDoc = hostWin.document;
+
+  const getStorage = () => {
+    try { return hostWin.localStorage; } catch (_) { return window.localStorage; }
+  };
+  const getTH = () => window.TavernHelper || hostWin.TavernHelper || null;
+  const getST = () => hostWin.SillyTavern || window.SillyTavern || null;
+  const getEventOn = () => (typeof window.eventOn === 'function' ? window.eventOn : (typeof hostWin.eventOn === 'function' ? hostWin.eventOn : null));
+  const getTavernEvents = () => window.tavern_events || hostWin.tavern_events || null;
+
+  if (hostWin.__NING_FUBEN_LOADED__) {
+    try { hostWin.__NING_FUBEN_CLEANUP__ && hostWin.__NING_FUBEN_CLEANUP__(); } catch (_) {}
   }
-  window.__NING_FUBEN_LOADED__ = true;
+  hostWin.__NING_FUBEN_LOADED__ = true;
 
   const DEFAULT_CONFIG = {
     theme: 'glass', // glass | dark | light
@@ -192,36 +210,37 @@
   }
 
   function loadConfig() {
-    const saved = safeJsonParse(localStorage.getItem(STORAGE_KEY_CFG) || '{}', {});
+    const saved = safeJsonParse(getStorage().getItem(STORAGE_KEY_CFG) || '{}', {});
     return Object.assign({}, DEFAULT_CONFIG, saved);
   }
 
   function saveConfig(cfg) {
-    try { localStorage.setItem(STORAGE_KEY_CFG, JSON.stringify(cfg)); } catch (_) {}
+    try { getStorage().setItem(STORAGE_KEY_CFG, JSON.stringify(cfg)); } catch (_) {}
   }
 
   function loadUserLibrary() {
-    const arr = safeJsonParse(localStorage.getItem(STORAGE_KEY_LIB) || '[]', []);
+    const arr = safeJsonParse(getStorage().getItem(STORAGE_KEY_LIB) || '[]', []);
     return Array.isArray(arr) ? arr : [];
   }
 
   function saveUserLibrary(list) {
-    try { localStorage.setItem(STORAGE_KEY_LIB, JSON.stringify(list)); } catch (_) {}
+    try { getStorage().setItem(STORAGE_KEY_LIB, JSON.stringify(list)); } catch (_) {}
   }
 
   function loadChatMap() {
-    const obj = safeJsonParse(localStorage.getItem(STORAGE_KEY_CHAT_MAP) || '{}', {});
+    const obj = safeJsonParse(getStorage().getItem(STORAGE_KEY_CHAT_MAP) || '{}', {});
     return obj && typeof obj === 'object' ? obj : {};
   }
 
   function saveChatMap(map) {
-    try { localStorage.setItem(STORAGE_KEY_CHAT_MAP, JSON.stringify(map)); } catch (_) {}
+    try { getStorage().setItem(STORAGE_KEY_CHAT_MAP, JSON.stringify(map)); } catch (_) {}
   }
 
   function getCurrentChatKey(cfg) {
     if (!cfg.perChatState) return '__global__';
     try {
-      const ctx = window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : null;
+      const st = getST();
+      const ctx = st && st.getContext ? st.getContext() : null;
       if (ctx) {
         const cid = ctx.chatId || ctx.groupId || (ctx.characterId != null ? 'char_' + ctx.characterId : '');
         if (cid) return String(cid);
@@ -384,7 +403,7 @@
     const content = shouldInject ? buildInjectionPrompt(st.activeDungeon) : '';
 
     try {
-      const th = window.TavernHelper;
+      const th = getTH();
       if (th && typeof th.injectPrompts === 'function' && typeof th.uninjectPrompts === 'function') {
         try { th.uninjectPrompts([INJECT_ID]); } catch (_) {}
         if (shouldInject && content) {
@@ -404,7 +423,8 @@
     } catch (_) {}
 
     try {
-      const ctx = window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : null;
+      const stObj = getST();
+      const ctx = stObj && stObj.getContext ? stObj.getContext() : null;
       if (ctx && typeof ctx.setExtensionPrompt === 'function') {
         const roleNum = config.injectRole === 'user' ? 1 : 0;
         ctx.setExtensionPrompt(
@@ -423,15 +443,17 @@
     const n = Math.max(1, Math.min(50, Number(limit) || 6));
     let rawMsgs = [];
     try {
-      if (window.TavernHelper && typeof window.TavernHelper.getChatMessages === 'function') {
-        const res = window.TavernHelper.getChatMessages('0-{{lastMessageId}}');
+      const th = getTH();
+      if (th && typeof th.getChatMessages === 'function') {
+        const res = th.getChatMessages('0-{{lastMessageId}}');
         if (Array.isArray(res)) rawMsgs = res;
       }
     } catch (_) {}
 
     if (!rawMsgs.length) {
       try {
-        const ctx = window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : null;
+        const stObj = getST();
+        const ctx = stObj && stObj.getContext ? stObj.getContext() : null;
         if (ctx && Array.isArray(ctx.chat)) rawMsgs = ctx.chat;
       } catch (_) {}
     }
@@ -482,7 +504,7 @@
     }
 
     const combined = `${systemPrompt}\n\n${userPrompt}`;
-    const th = window.TavernHelper;
+    const th = getTH();
     if (th && typeof th.generateRaw === 'function') {
       const res = await th.generateRaw({
         ordered_prompts: [
@@ -493,7 +515,8 @@
       if (typeof res === 'string' && res.trim()) return res;
     }
 
-    const ctx = window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : null;
+    const stObj = getST();
+    const ctx = stObj && stObj.getContext ? stObj.getContext() : null;
     if (ctx && typeof ctx.generateRaw === 'function') {
       const res = await ctx.generateRaw({ prompt: combined, systemPrompt });
       if (typeof res === 'string' && res.trim()) return res;
@@ -542,7 +565,7 @@
       publicSummary: '副本已生成（未能按标准JSON分段，完整内容已放入暗线大纲中，可点击编辑整理）。',
       publicRules: ['1. 请遵循副本内出现的一切明面提示。'],
       clearCondition: '查明副本真相并存活至通关节点。',
-      openingPrompt: `【系统提示：已进入新无限流副本】请依据注入的副本脚本，直接开启第一幕剧情，自然抛出环境、规则与第一个异样事件。`,
+      openingPrompt: '【系统提示：已进入新无限流副本】请依据注入的副本脚本，直接开启第一幕剧情，自然抛出环境、规则与第一个异样事件。',
       secretTruth: rawText.slice(0, 2000),
       outline: ['请展开暗线查看完整生成内容。'],
       foreshadowing: [],
@@ -558,7 +581,7 @@
       `【系统提示：已进入无限流副本《${dungeon.title}》】请严格按照后台注入的副本脚本开启第一幕：自然呈现场景氛围、表面规则与首个异常事件或NPC登场，自主推进剧情。`;
 
     try {
-      const th = window.TavernHelper;
+      const th = getTH();
       if (th && typeof th.triggerSlash === 'function') {
         const safeText = text.replace(/\|/g, '｜');
         await th.triggerSlash(`/send ${safeText} | /trigger`);
@@ -568,8 +591,8 @@
       }
     } catch (_) {}
 
-    const textarea = document.querySelector('#send_textarea');
-    const sendBtn = document.querySelector('#send_but');
+    const textarea = hostDoc.querySelector('#send_textarea');
+    const sendBtn = hostDoc.querySelector('#send_but');
     if (textarea) {
       textarea.value = text;
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
@@ -582,7 +605,7 @@
     }
 
     try {
-      await navigator.clipboard.writeText(text);
+      await hostWin.navigator.clipboard.writeText(text);
       showToast('已装备副本！开场语已复制，请粘贴发送');
     } catch (_) {
       showToast('已装备并开启注入，可直接发消息开玩！');
@@ -592,11 +615,11 @@
   // ---------- Toast ----------
   let toastTimer = null;
   function showToast(msg) {
-    let el = document.getElementById('nf-toast');
+    let el = hostDoc.getElementById('nf-toast');
     if (!el) {
-      el = document.createElement('div');
+      el = hostDoc.createElement('div');
       el.id = 'nf-toast';
-      document.body.appendChild(el);
+      hostDoc.body.appendChild(el);
     }
     el.textContent = msg;
     el.classList.add('show');
@@ -607,9 +630,9 @@
   // ---------- Styles ----------
   const STYLE_ID = 'ning-fuben-styles';
   function injectStyles() {
-    let old = document.getElementById(STYLE_ID);
+    let old = hostDoc.getElementById(STYLE_ID);
     if (old) old.remove();
-    const style = document.createElement('style');
+    const style = hostDoc.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
       #nf-root {
@@ -1135,7 +1158,7 @@
         transform: translateX(-50%) translateY(0);
       }
     `;
-    document.head.appendChild(style);
+    hostDoc.head.appendChild(style);
   }
 
   // ---------- Render Helpers ----------
@@ -1534,6 +1557,7 @@
   let rootEl = null;
   let fabEl = null;
   let idleTimer = null;
+  let mountTimers = [];
 
   function applyTheme() {
     if (!rootEl) return;
@@ -1644,7 +1668,7 @@
 
   async function handleGenerateDungeon() {
     if (uiState.isGenerating) return;
-    const extraEl = document.getElementById('nf-gen-extra');
+    const extraEl = hostDoc.getElementById('nf-gen-extra');
     if (extraEl) uiState.genExtra = extraEl.value;
 
     uiState.isGenerating = true;
@@ -1684,7 +1708,7 @@
     ].join('\n');
 
     const userPrompt = [
-      `请生成一个全新的无限流副本：`,
+      '请生成一个全新的无限流副本：',
       `- 题材：${genre}`,
       `- 难度：${uiState.genDifficulty}`,
       `- 氛围基调：${uiState.genTone}`,
@@ -1711,17 +1735,17 @@
   function downloadJsonFile(filename, dataObj) {
     const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
+    const a = hostDoc.createElement('a');
     a.href = url;
     a.download = filename;
-    document.body.appendChild(a);
+    hostDoc.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function triggerImportJson() {
-    const input = document.createElement('input');
+    const input = hostDoc.createElement('input');
     input.type = 'file';
     input.accept = '.json,application/json';
     input.onchange = () => {
@@ -1822,17 +1846,17 @@
         const st = getChatState();
         if (!st.activeDungeon) return;
         const updated = normalizeDungeon(Object.assign({}, st.activeDungeon, {
-          title: (document.getElementById('nf-edit-title') || {}).value,
-          genre: (document.getElementById('nf-edit-genre') || {}).value,
-          difficulty: (document.getElementById('nf-edit-diff') || {}).value,
-          publicSummary: (document.getElementById('nf-edit-summary') || {}).value,
-          publicRules: (document.getElementById('nf-edit-rules') || {}).value,
-          clearCondition: (document.getElementById('nf-edit-clear') || {}).value,
-          openingPrompt: (document.getElementById('nf-edit-opening') || {}).value,
-          secretTruth: (document.getElementById('nf-edit-truth') || {}).value,
-          outline: (document.getElementById('nf-edit-outline') || {}).value,
-          foreshadowing: (document.getElementById('nf-edit-fs') || {}).value,
-          npcs: (document.getElementById('nf-edit-npcs') || {}).value
+          title: (hostDoc.getElementById('nf-edit-title') || {}).value,
+          genre: (hostDoc.getElementById('nf-edit-genre') || {}).value,
+          difficulty: (hostDoc.getElementById('nf-edit-diff') || {}).value,
+          publicSummary: (hostDoc.getElementById('nf-edit-summary') || {}).value,
+          publicRules: (hostDoc.getElementById('nf-edit-rules') || {}).value,
+          clearCondition: (hostDoc.getElementById('nf-edit-clear') || {}).value,
+          openingPrompt: (hostDoc.getElementById('nf-edit-opening') || {}).value,
+          secretTruth: (hostDoc.getElementById('nf-edit-truth') || {}).value,
+          outline: (hostDoc.getElementById('nf-edit-outline') || {}).value,
+          foreshadowing: (hostDoc.getElementById('nf-edit-fs') || {}).value,
+          npcs: (hostDoc.getElementById('nf-edit-npcs') || {}).value
         }));
         setChatState({ activeDungeon: updated });
         uiState.editingCurrent = false;
@@ -1902,7 +1926,7 @@
         triggerImportJson();
       } else if (action === 'lib-delete') {
         const d = userLibrary.find((x) => x.id === id);
-        if (d && window.confirm(`确定要从副本库删除《${d.title}》吗？`)) {
+        if (d && hostWin.confirm(`确定要从副本库删除《${d.title}》吗？`)) {
           userLibrary = userLibrary.filter((x) => x.id !== id);
           saveUserLibrary(userLibrary);
           showToast('已删除该副本');
@@ -1928,9 +1952,9 @@
         saveConfig(config);
         renderModal();
       } else if (action === 'save-api-cfg') {
-        config.customApiUrl = ((document.getElementById('nf-api-url') || {}).value || '').trim();
-        config.customApiKey = ((document.getElementById('nf-api-key') || {}).value || '').trim();
-        config.customApiModel = ((document.getElementById('nf-api-model') || {}).value || '').trim();
+        config.customApiUrl = ((hostDoc.getElementById('nf-api-url') || {}).value || '').trim();
+        config.customApiKey = ((hostDoc.getElementById('nf-api-key') || {}).value || '').trim();
+        config.customApiModel = ((hostDoc.getElementById('nf-api-model') || {}).value || '').trim();
         saveConfig(config);
         showToast('独立 API 设置已保存');
       }
@@ -1947,7 +1971,7 @@
       } else if (t.id === 'nf-lib-search') {
         uiState.libSearch = t.value;
         renderModal();
-        const nextInput = document.getElementById('nf-lib-search');
+        const nextInput = hostDoc.getElementById('nf-lib-search');
         if (nextInput) {
           nextInput.focus();
           nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
@@ -1992,7 +2016,7 @@
 
   function applyFabPosition() {
     if (!fabEl) return;
-    const top = Math.max(48, Math.min(window.innerHeight - config.fabSize - 24, Number(config.fabTop) || 180));
+    const top = Math.max(48, Math.min(hostWin.innerHeight - config.fabSize - 24, Number(config.fabTop) || 180));
     fabEl.style.top = `${top}px`;
     if (config.fabSide === 'left') {
       fabEl.style.left = '10px';
@@ -2008,14 +2032,14 @@
   }
 
   function createFab() {
-    const old = document.getElementById('nf-fab');
+    const old = hostDoc.getElementById('nf-fab');
     if (old) old.remove();
 
-    fabEl = document.createElement('div');
+    fabEl = hostDoc.createElement('div');
     fabEl.id = 'nf-fab';
     fabEl.title = PLUGIN_NAME;
     fabEl.innerHTML = `<span class="nf-fab-icon">${escHtml(config.fabEmoji || '🌀')}</span><span class="nf-fab-dot"></span>`;
-    document.body.appendChild(fabEl);
+    hostDoc.body.appendChild(fabEl);
 
     applyFabPosition();
     applyTheme();
@@ -2044,9 +2068,9 @@
       const dy = e.clientY - startY;
       if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
       if (!moved) return;
-      const newTop = Math.max(40, Math.min(window.innerHeight - config.fabSize - 20, origTop + dy));
+      const newTop = Math.max(40, Math.min(hostWin.innerHeight - config.fabSize - 20, origTop + dy));
       fabEl.style.top = `${newTop}px`;
-      fabEl.style.left = `${Math.max(6, Math.min(window.innerWidth - config.fabSize - 6, e.clientX - config.fabSize / 2))}px`;
+      fabEl.style.left = `${Math.max(6, Math.min(hostWin.innerWidth - config.fabSize - 6, e.clientX - config.fabSize / 2))}px`;
       fabEl.style.right = 'auto';
     });
 
@@ -2059,7 +2083,7 @@
       } else {
         const rect = fabEl.getBoundingClientRect();
         config.fabTop = Math.round(rect.top);
-        config.fabSide = (rect.left + rect.width / 2) < window.innerWidth / 2 ? 'left' : 'right';
+        config.fabSide = (rect.left + rect.width / 2) < hostWin.innerWidth / 2 ? 'left' : 'right';
         saveConfig(config);
         applyFabPosition();
       }
@@ -2068,22 +2092,25 @@
   }
 
   function mountExtensionsEntry() {
-    // 1. #extensionsMenu
-    const extMenu = document.getElementById('extensionsMenu');
-    if (extMenu && !document.getElementById('nf-ext-menu-item')) {
-      const item = document.createElement('div');
+    // 1. 魔法棒扩展菜单 (#extensionsMenu)
+    const extMenu = hostDoc.getElementById('extensionsMenu');
+    if (extMenu && !hostDoc.getElementById('nf-ext-menu-item')) {
+      const item = hostDoc.createElement('div');
       item.id = 'nf-ext-menu-item';
       item.className = 'list-group-item flex-container flexGap5 interactable';
       item.style.cursor = 'pointer';
       item.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i><span>${PLUGIN_NAME}</span>`;
-      item.addEventListener('click', openPanel);
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openPanel();
+      });
       extMenu.appendChild(item);
     }
 
-    // 2. #extensions_settings2 or #extensions_settings
-    const drawer = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
-    if (drawer && !document.getElementById('nf-ext-drawer-entry')) {
-      const block = document.createElement('div');
+    // 2. 扩展设置抽屉 (#extensions_settings2 或 #extensions_settings)
+    const drawer = hostDoc.getElementById('extensions_settings2') || hostDoc.getElementById('extensions_settings');
+    if (drawer && !hostDoc.getElementById('nf-ext-drawer-entry')) {
+      const block = hostDoc.createElement('div');
       block.id = 'nf-ext-drawer-entry';
       block.className = 'inline-drawer';
       block.innerHTML = `
@@ -2103,6 +2130,16 @@
     }
   }
 
+  function bindWandButtonHook() {
+    const wandBtn = hostDoc.getElementById('extensionsMenuButton');
+    if (wandBtn && !wandBtn.__nfBound) {
+      wandBtn.__nfBound = true;
+      wandBtn.addEventListener('click', () => {
+        setTimeout(mountExtensionsEntry, 50);
+      });
+    }
+  }
+
   function bindChatChangeHook() {
     const onChatChanged = () => {
       syncInjection();
@@ -2111,10 +2148,13 @@
     };
 
     try {
-      if (typeof window.eventOn === 'function' && window.tavern_events && window.tavern_events.CHAT_CHANGED) {
-        window.eventOn(window.tavern_events.CHAT_CHANGED, onChatChanged);
-      } else if (window.SillyTavern && window.SillyTavern.getContext) {
-        const ctx = window.SillyTavern.getContext();
+      const evOn = getEventOn();
+      const tEvents = getTavernEvents();
+      if (evOn && tEvents && tEvents.CHAT_CHANGED) {
+        evOn(tEvents.CHAT_CHANGED, onChatChanged);
+      } else {
+        const stObj = getST();
+        const ctx = stObj && stObj.getContext ? stObj.getContext() : null;
         if (ctx && ctx.eventSource && ctx.event_types && ctx.event_types.CHAT_CHANGED) {
           ctx.eventSource.on(ctx.event_types.CHAT_CHANGED, onChatChanged);
         }
@@ -2124,32 +2164,37 @@
 
   function init() {
     injectStyles();
-    const oldRoot = document.getElementById('nf-root');
+    const oldRoot = hostDoc.getElementById('nf-root');
     if (oldRoot) oldRoot.remove();
 
-    rootEl = document.createElement('div');
+    rootEl = hostDoc.createElement('div');
     rootEl.id = 'nf-root';
     rootEl.innerHTML = `<div id="nf-overlay"><div id="nf-modal" role="dialog" aria-modal="true"></div></div>`;
-    document.body.appendChild(rootEl);
+    hostDoc.body.appendChild(rootEl);
 
     bindModalEvents();
     createFab();
     mountExtensionsEntry();
-    setTimeout(mountExtensionsEntry, 2000);
+    bindWandButtonHook();
+    mountTimers = [500, 1500, 3500].map((ms) => setTimeout(() => {
+      mountExtensionsEntry();
+      bindWandButtonHook();
+    }, ms));
     bindChatChangeHook();
     syncInjection();
   }
 
-  window.__NING_FUBEN_CLEANUP__ = () => {
+  hostWin.__NING_FUBEN_CLEANUP__ = () => {
     try { clearTimeout(idleTimer); } catch (_) {}
+    mountTimers.forEach((t) => { try { clearTimeout(t); } catch (_) {} });
     ['nf-root', 'nf-fab', 'nf-toast', 'nf-ext-menu-item', 'nf-ext-drawer-entry', STYLE_ID].forEach((id) => {
-      const el = document.getElementById(id);
+      const el = hostDoc.getElementById(id);
       if (el) el.remove();
     });
   };
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+  if (hostDoc.readyState === 'loading') {
+    hostDoc.addEventListener('DOMContentLoaded', init);
   } else {
     init();
   }
