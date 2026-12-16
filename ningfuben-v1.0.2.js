@@ -2,7 +2,7 @@
   'use strict';
 
   const PLUGIN_ID = 'ning_fuben_studio';
-  const PLUGIN_VERSION = '1.0.1';
+  const PLUGIN_VERSION = '1.0.2';
   const PLUGIN_NAME = '宁宁无限流副本工坊';
   const INJECT_ID = 'ning_fuben_director_inject';
   const STORAGE_KEY_CFG = 'ning_fuben_cfg_v1';
@@ -49,7 +49,8 @@
     customApiEnabled: false,
     customApiUrl: '',
     customApiKey: '',
-    customApiModel: ''
+    customApiModel: '',
+    customApiModels: []
   };
 
   const PRESET_DUNGEONS = [
@@ -211,7 +212,9 @@
 
   function loadConfig() {
     const saved = safeJsonParse(getStorage().getItem(STORAGE_KEY_CFG) || '{}', {});
-    return Object.assign({}, DEFAULT_CONFIG, saved);
+    const merged = Object.assign({}, DEFAULT_CONFIG, saved);
+    if (!Array.isArray(merged.customApiModels)) merged.customApiModels = [];
+    return merged;
   }
 
   function saveConfig(cfg) {
@@ -332,6 +335,8 @@
     genTone: '微恐悬疑',
     genExtra: '',
     isGenerating: false,
+    isFetchingModels: false,
+    modelFetchStatus: '',
     draftDungeon: null,
     editingCurrent: false,
     previewDungeonId: null
@@ -350,6 +355,102 @@
     chatMap[key] = Object.assign({ enabled: false, activeDungeon: null }, chatMap[key] || {}, patch);
     saveChatMap(chatMap);
     syncInjection();
+  }
+
+  // ---------- Custom API Model Fetching ----------
+  function normalizeBaseApiUrl(rawUrl) {
+    let url = String(rawUrl || '').trim().replace(/\/+$/, '');
+    url = url.replace(/\/chat\/completions$/i, '');
+    url = url.replace(/\/models$/i, '');
+    return url;
+  }
+
+  function extractModelIdsFromPayload(data) {
+    let list = [];
+    if (Array.isArray(data)) {
+      list = data;
+    } else if (data && Array.isArray(data.data)) {
+      list = data.data;
+    } else if (data && Array.isArray(data.models)) {
+      list = data.models;
+    }
+    const ids = list.map((item) => {
+      if (typeof item === 'string') return item.trim();
+      if (item && typeof item === 'object') {
+        const id = item.id || item.name || item.model || '';
+        return String(id).replace(/^models\//, '').trim();
+      }
+      return '';
+    }).filter(Boolean);
+    return Array.from(new Set(ids)).sort((a, b) => a.localeCompare(b));
+  }
+
+  async function handleFetchCustomModels() {
+    if (uiState.isFetchingModels) return;
+    const urlInput = hostDoc.getElementById('nf-api-url');
+    const keyInput = hostDoc.getElementById('nf-api-key');
+    const modelInput = hostDoc.getElementById('nf-api-model');
+    if (urlInput) config.customApiUrl = urlInput.value.trim();
+    if (keyInput) config.customApiKey = keyInput.value.trim();
+    if (modelInput) config.customApiModel = modelInput.value.trim();
+    saveConfig(config);
+
+    if (!config.customApiUrl) {
+      showToast('请先填写 API Base URL');
+      return;
+    }
+
+    uiState.isFetchingModels = true;
+    uiState.modelFetchStatus = '正在拉取模型列表…';
+    renderModal();
+
+    const base = normalizeBaseApiUrl(config.customApiUrl);
+    const candidates = /\/v\d+(?:beta\d*)?$/i.test(base)
+      ? [`${base}/models`]
+      : [`${base}/v1/models`, `${base}/models`];
+
+    const headers = { 'Accept': 'application/json' };
+    if (config.customApiKey) {
+      headers['Authorization'] = 'Bearer ' + config.customApiKey;
+    }
+
+    let lastErr = '';
+    let fetched = [];
+
+    for (const endpoint of candidates) {
+      try {
+        const resp = await fetch(endpoint, { method: 'GET', headers });
+        if (!resp.ok) {
+          lastErr = `HTTP ${resp.status}`;
+          continue;
+        }
+        const data = await resp.json();
+        const ids = extractModelIdsFromPayload(data);
+        if (ids.length) {
+          fetched = ids;
+          break;
+        } else {
+          lastErr = '返回列表为空';
+        }
+      } catch (err) {
+        lastErr = err && err.message ? err.message : '网络或跨域(CORS)受限';
+      }
+    }
+
+    uiState.isFetchingModels = false;
+    if (fetched.length) {
+      config.customApiModels = fetched;
+      if (!config.customApiModel || !fetched.includes(config.customApiModel)) {
+        config.customApiModel = fetched[0];
+      }
+      saveConfig(config);
+      uiState.modelFetchStatus = `已成功拉取 ${fetched.length} 个模型`;
+      showToast(`拉取成功！共 ${fetched.length} 个模型`);
+    } else {
+      uiState.modelFetchStatus = `拉取失败（${lastErr || '请检查地址、Key 或接口是否允许浏览器跨域'}），也可直接手动填写模型名`;
+      showToast('拉取模型失败，可检查 URL/Key 或手动填写');
+    }
+    renderModal();
   }
 
   // ---------- SillyTavern & TavernHelper Bridges ----------
@@ -475,10 +576,10 @@
 
   async function callModelForDungeon(systemPrompt, userPrompt) {
     if (config.customApiEnabled && config.customApiUrl && config.customApiKey) {
-      let url = config.customApiUrl.trim().replace(/\/+$/, '');
-      if (!/\/chat\/completions$/i.test(url)) {
-        url = url + '/chat/completions';
-      }
+      let base = normalizeBaseApiUrl(config.customApiUrl);
+      const url = /\/v\d+(?:beta\d*)?$/i.test(base)
+        ? `${base}/chat/completions`
+        : `${base}/v1/chat/completions`;
       const resp = await fetch(url, {
         method: 'POST',
         headers: {
@@ -573,43 +674,35 @@
     });
   }
 
-  async function sendOpeningToTavern(dungeon) {
+  async function fillOpeningToInput(dungeon) {
     if (!dungeon) return;
     setChatState({ enabled: true, activeDungeon: cloneObj(dungeon) });
 
     const text = dungeon.openingPrompt ||
       `【系统提示：已进入无限流副本《${dungeon.title}》】请严格按照后台注入的副本脚本开启第一幕：自然呈现场景氛围、表面规则与首个异常事件或NPC登场，自主推进剧情。`;
 
-    try {
-      const th = getTH();
-      if (th && typeof th.triggerSlash === 'function') {
-        const safeText = text.replace(/\|/g, '｜');
-        await th.triggerSlash(`/send ${safeText} | /trigger`);
-        showToast('已装备副本并发送开场！');
-        closePanel();
-        return;
-      }
-    } catch (_) {}
-
     const textarea = hostDoc.querySelector('#send_textarea');
-    const sendBtn = hostDoc.querySelector('#send_but');
     if (textarea) {
-      textarea.value = text;
+      const existing = textarea.value.trim();
+      textarea.value = existing ? `${existing}\n\n${text}` : text;
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      if (sendBtn) {
-        sendBtn.click();
-        showToast('已装备副本并触发发送！');
-        closePanel();
-        return;
-      }
+      textarea.dispatchEvent(new Event('change', { bubbles: true }));
+      closePanel();
+      try {
+        textarea.focus();
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      } catch (_) {}
+      showToast('已装备副本并填入输入框，确认后再发送～');
+      return;
     }
 
     try {
       await hostWin.navigator.clipboard.writeText(text);
-      showToast('已装备副本！开场语已复制，请粘贴发送');
+      showToast('已装备副本！开场语已复制，可粘贴到输入框');
     } catch (_) {
-      showToast('已装备并开启注入，可直接发消息开玩！');
+      showToast('已装备并开启注入，请手动输入开场消息');
     }
+    closePanel();
   }
 
   // ---------- Toast ----------
@@ -624,7 +717,7 @@
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
   }
 
   // ---------- Styles ----------
@@ -1277,7 +1370,7 @@
             <input class="nf-input" id="nf-edit-clear" value="${escHtml(d.clearCondition)}" />
           </div>
           <div class="nf-field">
-            <label class="nf-label">开场发送语（点“发送副本开场”时发出）</label>
+            <label class="nf-label">开场触发语（点“填入输入框”时放入聊天框，不会自动发送）</label>
             <textarea class="nf-textarea" id="nf-edit-opening">${escHtml(d.openingPrompt)}</textarea>
           </div>
           <div class="nf-field">
@@ -1314,7 +1407,7 @@
         </div>
         ${renderDungeonCardBody(d, { allowForeshadowToggle: true })}
         <div class="nf-btn-row" style="margin-top:14px;">
-          <button class="nf-btn primary" data-action="send-opening">🚀 发送副本开场</button>
+          <button class="nf-btn primary" data-action="fill-opening">📝 开场语填入输入框</button>
           <button class="nf-btn success" data-action="save-current-to-lib">${alreadySaved ? '💾 更新到副本库' : '💾 存入副本库'}</button>
           <button class="nf-btn danger" data-action="unequip-current">卸下副本</button>
         </div>
@@ -1349,8 +1442,8 @@
           <div class="nf-sub" style="margin-bottom:6px;">暗线真相、大纲和伏笔已默认折叠防剧透，满意可以直接装备或存入副本库以后复用～</div>
           ${renderDungeonCardBody(uiState.draftDungeon, { allowForeshadowToggle: false })}
           <div class="nf-btn-row" style="margin-top:14px;">
-            <button class="nf-btn primary" data-action="draft-equip-send">🚀 装备并发送开场</button>
-            <button class="nf-btn" data-action="draft-equip">📌 仅装备（暂不发送）</button>
+            <button class="nf-btn primary" data-action="draft-equip-fill">📝 装备并填入输入框</button>
+            <button class="nf-btn" data-action="draft-equip">📌 仅装备</button>
             <button class="nf-btn success" data-action="draft-save-lib">💾 存入副本库</button>
           </div>
         </div>
@@ -1429,7 +1522,7 @@
           <div class="nf-sub" style="margin:6px 0;">${escHtml(d.publicSummary)}</div>
           ${isPreview ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--nf-border);">${renderDungeonCardBody(d, { allowForeshadowToggle: false })}</div>` : ''}
           <div class="nf-btn-row">
-            <button class="nf-btn primary sm" data-action="lib-equip-send" data-id="${escHtml(d.id)}">🚀 选它开玩</button>
+            <button class="nf-btn primary sm" data-action="lib-equip-fill" data-id="${escHtml(d.id)}">📝 装备并填入输入框</button>
             <button class="nf-btn sm" data-action="lib-equip" data-id="${escHtml(d.id)}">📌 仅装备</button>
             <button class="nf-btn sm" data-action="lib-preview" data-id="${escHtml(d.id)}">${isPreview ? '收起预览' : '👁️ 防剧透预览'}</button>
             ${!d.isPreset ? `<button class="nf-btn sm" data-action="lib-export-one" data-id="${escHtml(d.id)}">📤 导出</button>` : ''}
@@ -1461,6 +1554,17 @@
   }
 
   function renderSettingsTab() {
+    const models = Array.isArray(config.customApiModels) ? config.customApiModels : [];
+    const modelOptionsHtml = models.length
+      ? `<div class="nf-field">
+          <label class="nf-label">已拉取模型列表（共 ${models.length} 个，点选自动填入）</label>
+          <select class="nf-select" id="nf-api-model-select">
+            <option value="">-- 请选择模型 --</option>
+            ${models.map((m) => `<option value="${escHtml(m)}" ${config.customApiModel === m ? 'selected' : ''}>${escHtml(m)}</option>`).join('')}
+          </select>
+        </div>`
+      : '';
+
     return `
       <div class="nf-card">
         <div class="nf-card-title"><span>🎨 外观与主题</span></div>
@@ -1536,18 +1640,25 @@
         </div>
         ${config.customApiEnabled ? `
           <div class="nf-field">
-            <label class="nf-label">API Base URL（OpenAI 兼容格式）</label>
+            <label class="nf-label">API Base URL（OpenAI 兼容格式，填到 /v1 或域名即可）</label>
             <input class="nf-input" id="nf-api-url" placeholder="https://your-api-endpoint/v1" value="${escHtml(config.customApiUrl)}" />
           </div>
           <div class="nf-field">
             <label class="nf-label">API Key（仅存本机浏览器）</label>
             <input class="nf-input" type="password" id="nf-api-key" placeholder="sk-..." value="${escHtml(config.customApiKey)}" />
           </div>
+          <div class="nf-btn-row" style="margin-top:0;margin-bottom:10px;">
+            <button class="nf-btn sm" data-action="fetch-models" ${uiState.isFetchingModels ? 'disabled' : ''}>
+              ${uiState.isFetchingModels ? '⏳ 正在拉取模型…' : '🔄 拉取模型列表'}
+            </button>
+            <button class="nf-btn primary sm" data-action="save-api-cfg">💾 保存 API 设置</button>
+          </div>
+          ${uiState.modelFetchStatus ? `<div class="nf-sub" style="margin-bottom:8px;">${escHtml(uiState.modelFetchStatus)}</div>` : ''}
+          ${modelOptionsHtml}
           <div class="nf-field">
-            <label class="nf-label">模型名称</label>
+            <label class="nf-label">当前使用的模型名称（拉取后可选，也可手动填写）</label>
             <input class="nf-input" id="nf-api-model" placeholder="例如 gemini-2.5-pro / gpt-4o" value="${escHtml(config.customApiModel)}" />
           </div>
-          <button class="nf-btn primary sm" data-action="save-api-cfg">保存 API 设置</button>
         ` : ''}
       </div>
     `;
@@ -1821,9 +1932,9 @@
           setChatState({ activeDungeon: st.activeDungeon });
           renderModal();
         }
-      } else if (action === 'send-opening') {
+      } else if (action === 'fill-opening') {
         const st = getChatState();
-        await sendOpeningToTavern(st.activeDungeon);
+        await fillOpeningToInput(st.activeDungeon);
       } else if (action === 'save-current-to-lib') {
         const st = getChatState();
         if (st.activeDungeon) {
@@ -1881,8 +1992,8 @@
         renderModal();
       } else if (action === 'run-generate') {
         await handleGenerateDungeon();
-      } else if (action === 'draft-equip-send') {
-        if (uiState.draftDungeon) await sendOpeningToTavern(uiState.draftDungeon);
+      } else if (action === 'draft-equip-fill') {
+        if (uiState.draftDungeon) await fillOpeningToInput(uiState.draftDungeon);
       } else if (action === 'draft-equip') {
         if (uiState.draftDungeon) {
           setChatState({ enabled: true, activeDungeon: cloneObj(uiState.draftDungeon) });
@@ -1902,9 +2013,9 @@
       } else if (action === 'lib-preview') {
         uiState.previewDungeonId = uiState.previewDungeonId === id ? null : id;
         renderModal();
-      } else if (action === 'lib-equip-send') {
+      } else if (action === 'lib-equip-fill') {
         const d = findDungeonById(id);
-        if (d) await sendOpeningToTavern(d);
+        if (d) await fillOpeningToInput(d);
       } else if (action === 'lib-equip') {
         const d = findDungeonById(id);
         if (d) {
@@ -1951,6 +2062,8 @@
         config.customApiEnabled = !config.customApiEnabled;
         saveConfig(config);
         renderModal();
+      } else if (action === 'fetch-models') {
+        await handleFetchCustomModels();
       } else if (action === 'save-api-cfg') {
         config.customApiUrl = ((hostDoc.getElementById('nf-api-url') || {}).value || '').trim();
         config.customApiKey = ((hostDoc.getElementById('nf-api-key') || {}).value || '').trim();
@@ -1988,15 +2101,31 @@
         config.injectDepth = Math.max(0, Math.min(10, Number(t.value) || 0));
         saveConfig(config);
         syncInjection();
+      } else if (t.id === 'nf-api-url') {
+        config.customApiUrl = t.value.trim();
+        saveConfig(config);
+      } else if (t.id === 'nf-api-key') {
+        config.customApiKey = t.value.trim();
+        saveConfig(config);
+      } else if (t.id === 'nf-api-model') {
+        config.customApiModel = t.value.trim();
+        saveConfig(config);
       }
     });
 
     rootEl.addEventListener('change', (e) => {
       const t = e.target;
-      if (t && t.id === 'nf-inject-role') {
+      if (!t || !t.id) return;
+      if (t.id === 'nf-inject-role') {
         config.injectRole = t.value === 'user' ? 'user' : 'system';
         saveConfig(config);
         syncInjection();
+      } else if (t.id === 'nf-api-model-select' && t.value) {
+        config.customApiModel = t.value;
+        saveConfig(config);
+        const modelInput = hostDoc.getElementById('nf-api-model');
+        if (modelInput) modelInput.value = t.value;
+        showToast(`已选择模型：${t.value}`);
       }
     });
   }
